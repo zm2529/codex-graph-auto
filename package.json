@@ -1,0 +1,26 @@
+{
+  "name": "codex-graph-auto",
+  "version": "0.11.5",
+  "description": "Codex workspace hook for automatic codegraph and graphify updates.",
+  "type": "module",
+  "bin": {
+    "graph-auto": "hooks/graph-auto.mjs"
+  },
+  "files": [
+    "README.md",
+    "hooks/graph-auto.mjs",
+    "bin/graph-auto",
+    "install.sh",
+    "uninstall.sh"
+  ],
+  "keywords": [
+    "codex",
+    "hooks",
+    "graphify",
+    "codegraph"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}

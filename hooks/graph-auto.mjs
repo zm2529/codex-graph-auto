@@ -201,9 +201,77 @@ async function setupWorkspace() {
   console.log('graph-auto initializing missing graph outputs...');
   ensureInitialized();
   console.log('graph-auto initialization check complete.');
-  if (!flags.has('--no-git-hooks')) installGitHooks();
+  if (!flags.has('--no-git-hooks')) installGitHooksForWorkspaces();
   if (!flags.has('--no-watch')) await maybeInstallWatch();
   console.log('graph-auto setup complete.');
+  if ((flags.has('--subprojects') || flags.has('--all-subprojects')) && !flags.has('--no-subprojects')) await setupSelectedSubprojects();
+}
+
+async function setupSelectedSubprojects() {
+  const projects = detectSubprojects();
+  if (projects.length === 0) return console.log('graph-auto subprojects: none detected.');
+  if (flags.has('--all-subprojects')) return setupSubprojects(projects);
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return;
+  console.log('Detected subprojects:');
+  projects.forEach((project, index) => console.log(`  ${index + 1}) ${path.relative(cwd, project)}`));
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await rl.question('Select subprojects: numbers/ranges, a=all, n=none [n]: ');
+    const selected = parseSelection(answer, projects.length).map((index) => projects[index]);
+    if (selected.length === 0) return console.log('graph-auto subprojects: skipped.');
+    setupSubprojects(selected);
+  } finally {
+    rl.close();
+  }
+}
+
+function setupSubprojects(projects) {
+  for (const project of projects) {
+    console.log(`graph-auto subproject setup: ${path.relative(cwd, project)}`);
+    runInteractive(process.execPath, [runnerPath, 'setup', '--no-subprojects', '--no-watch'], { cwd: project });
+  }
+}
+
+function detectSubprojects() {
+  const ignored = new Set(['.git', '.codegraph', 'graphify-out', 'node_modules', 'Pods', 'build', 'dist', 'DerivedData', '.worktrees', '.omx', '.cache', '.dart_tool', '.codex']);
+  const markers = new Set(['package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod', 'pubspec.yaml', 'Package.swift', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts', 'mix.exs', 'composer.json', 'Gemfile']);
+  const found = [];
+  const walk = (dir, depth) => {
+    if (depth > 3) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    if (dir !== cwd && entries.some((entry) => markers.has(entry.name) || entry.name.endsWith('.xcodeproj') || entry.name.endsWith('.xcworkspace'))) {
+      found.push(dir);
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || ignored.has(entry.name)) continue;
+      walk(path.join(dir, entry.name), depth + 1);
+    }
+  };
+  walk(cwd, 0);
+  return found.sort();
+}
+
+function parseSelection(answer, count) {
+  const value = answer.trim().toLowerCase();
+  if (!value || value === 'n' || value === 'none') return [];
+  if (value === 'a' || value === 'all') return Array.from({ length: count }, (_, index) => index);
+  const selected = new Set();
+  for (const part of value.split(/[,\s]+/).filter(Boolean)) {
+    const match = part.match(/^(\d+)(?:-(\d+))?$/);
+    if (!match) continue;
+    const start = Number(match[1]);
+    const end = Number(match[2] || match[1]);
+    for (let item = Math.min(start, end); item <= Math.max(start, end); item += 1) {
+      if (item >= 1 && item <= count) selected.add(item - 1);
+    }
+  }
+  return [...selected].sort((a, b) => a - b);
 }
 
 async function maybeConfigureGraphifyEnv() {
@@ -452,9 +520,9 @@ function handleIgnore() {
 }
 
 function handleGitHooks() {
-  if (subaction === 'install') return installGitHooks();
-  if (subaction === 'uninstall') return uninstallGitHooks();
-  if (!subaction || subaction === 'status') return printGitHookStatus();
+  if (subaction === 'install') return installGitHooksForWorkspaces();
+  if (subaction === 'uninstall') return uninstallGitHooksForWorkspace();
+  if (!subaction || subaction === 'status') return printGitHookWorkspaceStatus();
   throw new Error(`unknown git-hooks action: ${subaction}`);
 }
 
@@ -492,6 +560,74 @@ function printGitHookStatus() {
     return { hook: hookName, installed: fs.existsSync(hookPath) && fs.readFileSync(hookPath, 'utf8').includes(gitHookStart) };
   });
   console.log(JSON.stringify({ gitDir, hooks }, null, 2));
+}
+
+function installGitHooksForWorkspaces() {
+  const gitDir = gitDirPath();
+  fs.mkdirSync(path.join(gitDir, 'hooks'), { recursive: true });
+  writeGitWorkspaces(gitDir, [...new Set([...readGitWorkspaces(gitDir), cwd])]);
+  writeGitHookWorkspaceBlock(gitDir);
+  console.log(`graph-auto git hooks installed: ${gitDir}/hooks`);
+}
+
+function uninstallGitHooksForWorkspace() {
+  const gitDir = gitDirPath();
+  const remaining = readGitWorkspaces(gitDir).filter((workspace) => workspace !== cwd);
+  writeGitWorkspaces(gitDir, remaining);
+  if (remaining.length > 0) {
+    writeGitHookWorkspaceBlock(gitDir);
+  } else {
+    for (const hookName of ['post-commit', 'post-checkout']) {
+      const hookPath = path.join(gitDir, 'hooks', hookName);
+      if (!fs.existsSync(hookPath)) continue;
+      fs.writeFileSync(hookPath, stripBlock(fs.readFileSync(hookPath, 'utf8'), gitHookStart, gitHookEnd));
+    }
+    fs.rmSync(gitWorkspacesPath(gitDir), { force: true });
+  }
+  console.log(`graph-auto git hooks removed for workspace: ${cwd}`);
+}
+
+function printGitHookWorkspaceStatus() {
+  const gitDir = gitDirPath({ allowMissing: true });
+  if (!gitDir) return console.log(JSON.stringify({ installed: false, reason: 'not_git_repo' }, null, 2));
+  const hooks = ['post-commit', 'post-checkout'].map((hookName) => {
+    const hookPath = path.join(gitDir, 'hooks', hookName);
+    return { hook: hookName, installed: fs.existsSync(hookPath) && fs.readFileSync(hookPath, 'utf8').includes(gitHookStart) };
+  });
+  console.log(JSON.stringify({ gitDir, hooks, workspaces: readGitWorkspaces(gitDir) }, null, 2));
+}
+
+function writeGitHookWorkspaceBlock(gitDir) {
+  const workspaceFile = gitWorkspacesPath(gitDir);
+  for (const hookName of ['post-commit', 'post-checkout']) {
+    const hookPath = path.join(gitDir, 'hooks', hookName);
+    const existing = fs.existsSync(hookPath) ? fs.readFileSync(hookPath, 'utf8') : '#!/bin/sh\n';
+    const cleaned = stripBlock(existing, gitHookStart, gitHookEnd);
+    const block = `${gitHookStart}\nif command -v node >/dev/null 2>&1 && [ -f ${shellQuote(runnerPath)} ] && [ -f ${shellQuote(workspaceFile)} ]; then\n while IFS= read -r workspace; do\n  [ -d "$workspace" ] || continue\n  (cd "$workspace" && nohup node ${shellQuote(runnerPath)} git-hook-run >/dev/null 2>&1 &)\n done < ${shellQuote(workspaceFile)}\nfi\n${gitHookEnd}\n`;
+    fs.writeFileSync(hookPath, `${cleaned.trimEnd()}\n${block}`, { mode: 0o755 });
+    try {
+      fs.chmodSync(hookPath, 0o755);
+    } catch {}
+  }
+}
+
+function gitWorkspacesPath(gitDir) {
+  return path.join(gitDir, 'graph-auto-workspaces');
+}
+
+function readGitWorkspaces(gitDir) {
+  try {
+    return fs.readFileSync(gitWorkspacesPath(gitDir), 'utf8').split(/\r?\n/).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function writeGitWorkspaces(gitDir, workspaces) {
+  const file = gitWorkspacesPath(gitDir);
+  const lines = [...new Set(workspaces)].sort();
+  if (lines.length === 0) return fs.rmSync(file, { force: true });
+  fs.writeFileSync(file, `${lines.join('\n')}\n`);
 }
 
 function gitDirPath(options = {}) {
@@ -739,8 +875,9 @@ function commandExists(command) {
   return spawnSync('sh', ['-lc', `command -v ${shellQuote(command)} >/dev/null 2>&1`], { encoding: 'utf8' }).status === 0;
 }
 
-function runInteractive(command, commandArgs) {
-  const result = spawnSync(command, commandArgs, { stdio: 'inherit' });
+function runInteractive(command, commandArgs, options = {}) {
+  const nextCwd = options.cwd || process.cwd();
+  const result = spawnSync(command, commandArgs, { stdio: 'inherit', cwd: nextCwd, env: { ...process.env, PWD: nextCwd } });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${command} ${commandArgs.join(' ')} failed with ${result.status}`);
 }

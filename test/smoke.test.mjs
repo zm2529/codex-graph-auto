@@ -126,6 +126,50 @@ exit 0
   assert.equal(fs.existsSync(path.join(workspace, '.codex', 'graph-auto', 'dirty')), false);
 });
 
+test('codegraph update runs without graphify when only codegraph is available', () => {
+  const root = tempDir();
+  const workspace = path.join(root, 'workspace');
+  const log = path.join(root, 'tools.log');
+  const bin = path.join(root, 'bin');
+  fs.mkdirSync(path.join(workspace, '.codex', 'graph-auto'), { recursive: true });
+  fs.mkdirSync(bin, { recursive: true });
+  writeExecutable(
+    path.join(bin, 'fake-codegraph'),
+    `#!/bin/sh
+echo codegraph "$@" >> "${log}"
+exit 0
+`
+  );
+  fs.writeFileSync(
+    path.join(workspace, '.codex', 'graph-auto.json'),
+    JSON.stringify({ enabled: true, codegraph: 'fake-codegraph', graphify: 'missing-graphify', minUpdateIntervalSeconds: 0, resourceGuard: false })
+  );
+  fs.writeFileSync(path.join(workspace, '.codex', 'graph-auto', 'dirty'), new Date().toISOString());
+
+  runGraphAuto(workspace, ['update'], { PATH: `${bin}:${process.env.PATH}` });
+
+  assert.match(fs.readFileSync(log, 'utf8'), /codegraph sync \./);
+  assert.equal(fs.existsSync(path.join(workspace, '.codex', 'graph-auto', 'dirty')), false);
+});
+
+test('update skips cleanly when both graph tools are missing', () => {
+  const root = tempDir();
+  const workspace = path.join(root, 'workspace');
+  fs.mkdirSync(path.join(workspace, '.codex', 'graph-auto'), { recursive: true });
+  fs.writeFileSync(
+    path.join(workspace, '.codex', 'graph-auto.json'),
+    JSON.stringify({ enabled: true, codegraph: 'missing-codegraph', graphify: 'missing-graphify', minUpdateIntervalSeconds: 0, resourceGuard: false })
+  );
+  fs.writeFileSync(path.join(workspace, '.codex', 'graph-auto', 'dirty'), new Date().toISOString());
+
+  runGraphAuto(workspace, ['update']);
+
+  const status = JSON.parse(fs.readFileSync(path.join(workspace, '.codex', 'graph-auto', 'status.json'), 'utf8'));
+  assert.equal(status.status, 'skipped');
+  assert.equal(status.reason, 'missing_deps');
+  assert.equal(fs.existsSync(path.join(workspace, '.codex', 'graph-auto', 'dirty')), true);
+});
+
 test('macOS resource guard uses memory pressure instead of raw free memory', () => {
   if (process.platform !== 'darwin') return;
   const root = tempDir();

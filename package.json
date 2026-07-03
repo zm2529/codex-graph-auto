@@ -3,13 +3,17 @@
   "version": "0.12.0",
   "description": "Codex workspace hook for automatic codegraph and graphify updates.",
   "type": "module",
- "bin": {
- "graph-auto": "hooks/graph-auto.mjs"
- },
- "scripts": {
- "test": "node --test test/smoke.test.mjs"
- },
- "files": [
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zm2529/codex-graph-auto.git"
+  },
+  "bin": {
+    "graph-auto": "hooks/graph-auto.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/smoke.test.mjs"
+  },
+  "files": [
     "README.md",
     "hooks/graph-auto.mjs",
     "bin/graph-auto",

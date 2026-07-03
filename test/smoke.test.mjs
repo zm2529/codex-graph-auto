@@ -100,6 +100,36 @@ test('scan root can include sibling repositories from a nested directory', () =>
   assert.equal(fs.existsSync(path.join(sibling, '.codex', 'graph-auto.json')), true);
 });
 
+test('setup update tools runs package updates and integration sync', () => {
+  const root = tempDir();
+  const codeHome = path.join(root, 'codex');
+  const workspace = path.join(root, 'workspace');
+  const log = path.join(root, 'tools.log');
+  const bin = path.join(root, 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  gitInit(workspace);
+  for (const command of ['uv', 'npm', 'graphify', 'codegraph']) {
+    writeExecutable(
+      path.join(bin, command),
+      `#!/bin/sh
+echo ${command} "$@" >> "${log}"
+exit 0
+`
+    );
+  }
+
+  runGraphAuto(workspace, ['setup', '--update-tools', '--no-init', '--no-watch', '--no-git-hooks', '--no-subprojects'], {
+    CODEX_HOME: codeHome,
+    PATH: `${bin}:${process.env.PATH}`,
+  });
+
+  const output = fs.readFileSync(log, 'utf8');
+  assert.match(output, /uv tool install graphifyy\[openai\] --force/);
+  assert.match(output, /npm install -g @colbymchenry\/codegraph/);
+  assert.match(output, /graphify install --platform codex/);
+  assert.match(output, /codegraph install --target codex --location global --yes/);
+});
+
 test('graphify update runs without codegraph when only graphify is available', () => {
   const root = tempDir();
   const workspace = path.join(root, 'workspace');

@@ -68,7 +68,7 @@ try {
   } else if (action === 'git-hook-run') {
     if (isEnabled()) {
       markDirty();
-      updateIfDirty();
+      updateIfDirty({ force: true });
     }
   } else if (!isEnabled()) {
     process.exit(0);
@@ -891,7 +891,7 @@ function markDirty() {
   writeStatus('dirty', { action: 'dirty' });
 }
 
-function updateIfDirty() {
+function updateIfDirty(options = {}) {
   ensureStateDir();
   if (!fs.existsSync(dirtyPath)) return;
   const { codegraphAvailable, graphifyAvailable, missing } = availableGraphCommands('update');
@@ -901,9 +901,9 @@ function updateIfDirty() {
     writeStatus('skipped', { action: 'update', reason: 'missing_deps', missing });
     return;
   }
-  if (tooSoon()) return;
+  if (!options.force && tooSoon()) return;
   if (tooLarge()) return;
-  if (!resourcesOk()) return;
+  if (!options.force && !resourcesOk()) return;
   const lockFd = acquireLock();
   if (lockFd === null) {
     writeStatus('skipped', { action: 'update', reason: 'locked', lock: lockPath });

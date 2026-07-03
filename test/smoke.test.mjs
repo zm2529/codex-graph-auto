@@ -162,6 +162,33 @@ exit 0
   assert.equal(fs.existsSync(path.join(workspace, '.codex', 'graph-auto', 'dirty')), false);
 });
 
+test('git hook run bypasses debounce and resource guard', () => {
+  const root = tempDir();
+  const workspace = path.join(root, 'workspace');
+  const log = path.join(root, 'tools.log');
+  const bin = installFakeTools(root, log);
+  fs.mkdirSync(path.join(workspace, '.codex', 'graph-auto'), { recursive: true });
+  fs.writeFileSync(
+    path.join(workspace, '.codex', 'graph-auto.json'),
+    JSON.stringify({
+      enabled: true,
+      codegraph: 'codegraph',
+      graphify: 'graphify',
+      minUpdateIntervalSeconds: 999,
+      resourceGuard: true,
+      maxLoadPerCore: 0,
+      minFreeMemoryMb: 999999,
+    })
+  );
+  fs.writeFileSync(path.join(workspace, '.codex', 'graph-auto', 'last-ok.json'), JSON.stringify({ at: new Date().toISOString() }));
+
+  runGraphAuto(workspace, ['git-hook-run'], { PATH: `${bin}:${process.env.PATH}` });
+
+  assert.match(fs.readFileSync(log, 'utf8'), /codegraph sync \./);
+  assert.match(fs.readFileSync(log, 'utf8'), /graphify \. --update/);
+  assert.equal(fs.existsSync(path.join(workspace, '.codex', 'graph-auto', 'dirty')), false);
+});
+
 test('init guard skips large workspace unless --yes-init is passed', () => {
   const root = tempDir();
   const workspace = path.join(root, 'workspace');

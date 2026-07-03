@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { emitKeypressEvents } from 'node:readline';
 import readline from 'node:readline/promises';
 
 const args = process.argv.slice(2);
@@ -37,13 +38,15 @@ let graphAutoEnv = readEnvFile();
 const config = loadConfig();
 
 try {
-  if (action === 'install') {
+  if (action === 'help' || action === '--help' || action === '-h') {
+    printHelp();
+  } else if (action === 'install') {
     installCodexHooks();
     await ensureDependenciesInteractive();
-  } else if (action === 'setup') {
-    await setupWorkspace();
-  } else if (action === 'init') {
-    ensureInitialized();
+} else if (action === 'setup') {
+  await setupWorkspace();
+} else if (action === 'init') {
+  await ensureInitialized();
   } else if (action === 'uninstall') {
     uninstallCodexHooks();
   } else if (action === 'configure') {
@@ -87,6 +90,111 @@ function isEnabled() {
   return Boolean(config.enabled || fs.existsSync(markerPath));
 }
 
+function canUseTui() {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY && process.stdin.setRawMode);
+}
+
+async function tuiQuestion(prompt) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return await rl.question(prompt);
+  } finally {
+    rl.close();
+  }
+}
+
+function createTuiInput() {
+  return {
+    question: tuiQuestion,
+    select: tuiSelect,
+  };
+}
+
+async function tuiConfirm(title, defaultYes) {
+  return Boolean(await tuiSelect(title, [
+    { label: 'Yes', value: true },
+    { label: 'No', value: false },
+  ], { cursor: defaultYes ? 0 : 1 }));
+}
+
+async function tuiSelect(title, choices, options = {}) {
+  const result = await tuiPrompt(title, choices, {
+    cursor: options.cursor || 0,
+    hint: 'Use Up/Down, Enter to confirm, Esc/q to cancel.',
+  });
+  if (result === null) return null;
+  return result[0];
+}
+
+async function tuiMultiSelect(title, choices) {
+  return tuiPrompt(title, choices, {
+    multiple: true,
+    hint: 'Use Up/Down, Space to toggle, a all, n none, Enter to confirm, Esc/q to cancel.',
+  });
+}
+
+async function tuiPrompt(title, choices, options = {}) {
+  if (!canUseTui()) throw new Error('TUI requires an interactive terminal');
+  let cursor = Math.min(Math.max(options.cursor || 0, 0), Math.max(choices.length - 1, 0));
+  const selected = new Set(options.selected || []);
+  let renderedLines = 0;
+  let done = false;
+  emitKeypressEvents(process.stdin);
+  const wasRaw = process.stdin.isRaw;
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+
+  const clear = () => {
+    if (renderedLines > 0) process.stdout.write(`\x1b[${renderedLines}F\x1b[J`);
+  };
+  const render = () => {
+    clear();
+    const rows = [title, options.hint, ''];
+    choices.forEach((choice, index) => {
+      const marker = index === cursor ? '>' : ' ';
+      const check = options.multiple ? (selected.has(index) ? '[x]' : '[ ]') : index === cursor ? '(*)' : '( )';
+      rows.push(`${marker} ${check} ${choice.label}`);
+    });
+    process.stdout.write(`${rows.join('\n')}\n`);
+    renderedLines = rows.length;
+  };
+
+  return await new Promise((resolve) => {
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      process.stdin.off('keypress', onKey);
+      process.stdin.setRawMode(wasRaw);
+      process.stdin.pause();
+      clear();
+      process.stdout.write('\n');
+      resolve(value);
+    };
+    const onKey = (str, key = {}) => {
+      if (key.ctrl && key.name === 'c') process.exit(130);
+      if (key.name === 'escape' || str === 'q') {
+        finish(null);
+        return;
+      }
+      if (key.name === 'up') cursor = (cursor + choices.length - 1) % choices.length;
+      else if (key.name === 'down') cursor = (cursor + 1) % choices.length;
+      else if (options.multiple && key.name === 'space') {
+        selected.has(cursor) ? selected.delete(cursor) : selected.add(cursor);
+      } else if (options.multiple && str === 'a') {
+        choices.forEach((_, index) => selected.add(index));
+      } else if (options.multiple && str === 'n') {
+        selected.clear();
+      } else if (key.name === 'return') {
+        finish(options.multiple ? [...selected].sort((a, b) => a - b).map((index) => choices[index].value) : [choices[cursor].value]);
+        return;
+      }
+      render();
+    };
+    process.stdin.on('keypress', onKey);
+    render();
+  });
+}
+
 function readHookInput() {
   if (process.stdin.isTTY) return {};
   try {
@@ -102,6 +210,7 @@ function loadConfig() {
     enabled: false,
     minUpdateIntervalSeconds: 300,
     maxFiles: 20000,
+    initMaxFiles: 20000,
     commandTimeoutSeconds: 120,
     initCommandTimeoutSeconds: 900,
     resourceGuard: true,
@@ -170,72 +279,148 @@ function setEnabled(enabled) {
 
 async function ensureDependenciesInteractive() {
   const missing = [
-    ['codegraph', 'npm install -g codegraph'],
-    ['graphify', 'npm install -g graphifyy'],
+    ['codegraph', toolInstallPlan('codegraph')],
+    ['graphify', toolInstallPlan('graphify')],
   ].filter(([command]) => !commandExists(command));
   if (missing.length === 0) return;
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     console.error(`graph-auto: missing ${missing.map(([command]) => command).join(', ')}`);
-    console.error(`Install: ${missing.map(([, install]) => install).join(' && ')}`);
+    console.error(`Install: ${missing.map(([, plan]) => plan.install).join(' && ')}`);
     process.exit(1);
   }
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    for (const [command, install] of missing) {
-      const answer = await rl.question(`${command} not found. Run "${install}" now? [Y/n] `);
-      if (!/^n(o)?$/i.test(answer.trim())) {
-        runInteractive('npm', ['install', '-g', command === 'graphify' ? 'graphifyy' : command]);
-      }
+  for (const [command, plan] of missing) {
+    if (!commandExists(plan.installer)) {
+      console.log(`graph-auto ${command} install skipped: ${plan.installer} is not installed. ${plan.installerHint}`);
+      continue;
     }
-  } finally {
-    rl.close();
+    if (await tuiConfirm(`${command} not found. Run "${plan.install}" now?`, true)) {
+      runInteractive(plan.installer, plan.args);
+    }
+  }
+  const stillMissing = missing.map(([command]) => command).filter((command) => !commandExists(command));
+  if (stillMissing.length > 0) {
+    console.log(`graph-auto dependencies skipped: ${stillMissing.join(', ')} missing; installed tools will still run independently.`);
+  }
+}
+
+function toolInstallPlan(tool) {
+  if (tool === 'graphify') {
+    return {
+      install: 'uv tool install "graphifyy[openai]"',
+      installer: 'uv',
+      args: ['tool', 'install', 'graphifyy[openai]'],
+      installerHint: commandExists('brew') ? 'Install uv first: brew install uv' : 'Install uv first: https://docs.astral.sh/uv/getting-started/installation/',
+    };
+  }
+  return {
+    install: 'npm install -g @colbymchenry/codegraph',
+    installer: 'npm',
+    args: ['install', '-g', '@colbymchenry/codegraph'],
+    installerHint: 'Install Node.js/npm first: https://nodejs.org/',
+  };
+}
+
+async function maybeSyncTools() {
+  if (flags.has('--no-tool-sync')) return;
+  if (flags.has('--update-tools')) updateToolPackages();
+  syncToolInstall('graphify', ['install', '--platform', 'codex']);
+  syncToolInstall('codegraph', ['install', '--target', 'codex', '--location', 'global', '--yes']);
+}
+
+function updateToolPackages() {
+  if (commandExists('uv')) {
+    const result = runRaw('uv', ['tool', 'install', 'graphifyy[openai]', '--force'], { allowFailure: true });
+    if (result.status === 0) console.log('graph-auto graphify package updated.');
+    else console.error(`graph-auto graphify package update skipped: ${(result.stderr || result.stdout || '').trim()}`);
+  } else {
+    console.error(`graph-auto graphify package update skipped: ${toolInstallPlan('graphify').installerHint}`);
+  }
+  if (commandExists('npm')) {
+    const result = runRaw('npm', ['install', '-g', '@colbymchenry/codegraph'], { allowFailure: true });
+    if (result.status === 0) console.log('graph-auto codegraph package updated.');
+    else console.error(`graph-auto codegraph package update skipped: ${(result.stderr || result.stdout || '').trim()}`);
+  } else {
+    console.error(`graph-auto codegraph package update skipped: ${toolInstallPlan('codegraph').installerHint}`);
+  }
+}
+
+function syncToolInstall(command, commandArgs) {
+  if (!commandExists(command)) return;
+  const result = runRaw(command, commandArgs, { allowFailure: true });
+  if (result.status === 0) {
+    console.log(`graph-auto ${command} integration synced.`);
+  } else {
+    console.error(`graph-auto ${command} integration sync skipped: ${(result.stderr || result.stdout || '').trim()}`);
   }
 }
 
 async function setupWorkspace() {
   installCodexHooks();
   await ensureDependenciesInteractive();
+  await maybeSyncTools();
   await maybeConfigureGraphifyEnv();
-  setEnabled(true);
-  handleIgnore();
-  console.log('graph-auto initializing missing graph outputs...');
-  ensureInitialized();
-  console.log('graph-auto initialization check complete.');
-  if (!flags.has('--no-git-hooks')) installGitHooksForWorkspaces();
-  if (!flags.has('--no-watch')) await maybeInstallWatch();
+  const rootGitDir = gitDirPath({ allowMissing: true });
+  const subprojects = flags.has('--no-subprojects') ? [] : detectSubprojects();
+  const rootOnly = rootGitDir || subprojects.length === 0;
+  if (rootOnly) {
+    setEnabled(true);
+    handleIgnore();
+    console.log('graph-auto initializing missing graph outputs...');
+    await ensureInitialized();
+    console.log('graph-auto initialization check complete.');
+    if (!flags.has('--no-git-hooks')) {
+      if (rootGitDir) installGitHooksForWorkspaces();
+      else console.log('graph-auto git hooks skipped: not inside a git repository.');
+    }
+    if (!flags.has('--no-watch')) await maybeInstallWatch();
+  } else {
+    console.log('graph-auto parent setup skipped: selection root only; configuring subprojects.');
+  }
   console.log('graph-auto setup complete.');
-  if ((flags.has('--subprojects') || flags.has('--all-subprojects')) && !flags.has('--no-subprojects')) await setupSelectedSubprojects();
+  if (!flags.has('--no-subprojects')) await setupSelectedSubprojects(subprojects);
 }
 
-async function setupSelectedSubprojects() {
-  const projects = detectSubprojects();
+async function setupSelectedSubprojects(projects = detectSubprojects()) {
   if (projects.length === 0) return console.log('graph-auto subprojects: none detected.');
   if (flags.has('--all-subprojects')) return setupSubprojects(projects);
   if (!process.stdin.isTTY || !process.stdout.isTTY) return;
-  console.log('Detected subprojects:');
-  projects.forEach((project, index) => console.log(`  ${index + 1}) ${path.relative(cwd, project)}`));
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const answer = await rl.question('Select subprojects: numbers/ranges, a=all, n=none [n]: ');
-    const selected = parseSelection(answer, projects.length).map((index) => projects[index]);
-    if (selected.length === 0) return console.log('graph-auto subprojects: skipped.');
-    setupSubprojects(selected);
-  } finally {
-    rl.close();
-  }
+  const selected = await tuiMultiSelect(
+    'Select subprojects',
+    projects.map((project) => ({ label: subprojectLabel(project), value: project }))
+  );
+  if (!selected || selected.length === 0) return console.log('graph-auto subprojects: skipped.');
+  setupSubprojects(selected);
 }
 
 function setupSubprojects(projects) {
   for (const project of projects) {
     console.log(`graph-auto subproject setup: ${path.relative(cwd, project)}`);
-    runInteractive(process.execPath, [runnerPath, 'setup', '--no-subprojects', '--no-watch'], { cwd: project });
+    runInteractive(process.execPath, [runnerPath, 'setup', '--no-subprojects', '--no-watch', '--no-tool-sync'], { cwd: project });
   }
+}
+
+function flagValue(name) {
+  const inline = args.find((arg) => arg.startsWith(`${name}=`));
+  if (inline) return inline.slice(name.length + 1);
+  const index = args.indexOf(name);
+  if (index >= 0 && args[index + 1] && !args[index + 1].startsWith('--')) return args[index + 1];
+  return '';
+}
+
+function subprojectScanRoot() {
+  const scanRoot = flagValue('--scan-root');
+  if (scanRoot) return path.resolve(cwd, scanRoot);
+  return cwd;
+}
+
+function subprojectLabel(project) {
+  return path.relative(subprojectScanRoot(), project);
 }
 
 function detectSubprojects() {
   const ignored = new Set(['.git', '.codegraph', 'graphify-out', 'node_modules', 'Pods', 'build', 'dist', 'DerivedData', '.worktrees', '.omx', '.cache', '.dart_tool', '.codex']);
-  const markers = new Set(['package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod', 'pubspec.yaml', 'Package.swift', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts', 'mix.exs', 'composer.json', 'Gemfile']);
-  const found = [];
+  const root = subprojectScanRoot();
+  const found = new Set();
   const walk = (dir, depth) => {
     if (depth > 3) return;
     let entries = [];
@@ -244,8 +429,8 @@ function detectSubprojects() {
     } catch {
       return;
     }
-    if (dir !== cwd && entries.some((entry) => markers.has(entry.name) || entry.name.endsWith('.xcodeproj') || entry.name.endsWith('.xcworkspace'))) {
-      found.push(dir);
+    if (dir !== root && entries.some((entry) => entry.name === '.git')) {
+      found.add(dir);
       return;
     }
     for (const entry of entries) {
@@ -253,37 +438,14 @@ function detectSubprojects() {
       walk(path.join(dir, entry.name), depth + 1);
     }
   };
-  walk(cwd, 0);
-  return found.sort();
-}
-
-function parseSelection(answer, count) {
-  const value = answer.trim().toLowerCase();
-  if (!value || value === 'n' || value === 'none') return [];
-  if (value === 'a' || value === 'all') return Array.from({ length: count }, (_, index) => index);
-  const selected = new Set();
-  for (const part of value.split(/[,\s]+/).filter(Boolean)) {
-    const match = part.match(/^(\d+)(?:-(\d+))?$/);
-    if (!match) continue;
-    const start = Number(match[1]);
-    const end = Number(match[2] || match[1]);
-    for (let item = Math.min(start, end); item <= Math.max(start, end); item += 1) {
-      if (item >= 1 && item <= count) selected.add(item - 1);
-    }
-  }
-  return [...selected].sort((a, b) => a - b);
+  walk(root, 0);
+  return [...found].sort();
 }
 
 async function maybeConfigureGraphifyEnv() {
   if (!process.stdin.isTTY || !process.stdout.isTTY) return;
   if (hasGraphifyAuthEnv()) return;
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const answer = await rl.question('Configure graphify API key/env now? [Y/n] ');
-    if (!/^n(o)?$/i.test(answer.trim())) await configureGraphifyEnv(rl);
-  } finally {
-    rl.close();
-  }
+  if (await tuiConfirm('Configure graphify API key/env now?', true)) await configureGraphifyEnv(createTuiInput());
 }
 
 function hasGraphifyAuthEnv() {
@@ -305,13 +467,7 @@ async function maybeInstallGitHooks() {
   }
   if (!process.stdin.isTTY || !process.stdout.isTTY) return;
   if (!gitDirPath({ allowMissing: true })) return;
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const answer = await rl.question('Install git post-commit/post-checkout hooks for this repo? [y/N] ');
-    if (/^y(es)?$/i.test(answer.trim())) installGitHooks();
-  } finally {
-    rl.close();
-  }
+  if (await tuiConfirm('Install git post-commit/post-checkout hooks for this repo?', false)) installGitHooks();
 }
 
 async function configureInteractive() {
@@ -321,16 +477,22 @@ async function configureInteractive() {
     await configureGraphifyEnv({ question: async () => answers[index++] || '' });
     return;
   }
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    await configureGraphifyEnv(rl);
-  } finally {
-    rl.close();
-  }
+  await configureGraphifyEnv(createTuiInput());
 }
 
 async function configureGraphifyEnv(rl) {
   fs.mkdirSync(codexHome, { recursive: true });
+  let choice = '';
+  if (rl.select) {
+    choice = await rl.select('Configure graphify provider', [
+      { label: 'Gemini', value: '1' },
+      { label: 'OpenAI / OpenAI-compatible', value: '2' },
+      { label: 'DeepSeek', value: '3' },
+      { label: 'Anthropic', value: '4' },
+      { label: 'Kimi', value: '5' },
+      { label: 'Custom OpenAI-compatible', value: '6' },
+    ]);
+  } else {
   console.log('Configure graphify provider:');
   console.log('  1) Gemini');
   console.log('  2) OpenAI / OpenAI-compatible');
@@ -338,7 +500,9 @@ async function configureGraphifyEnv(rl) {
   console.log('  4) Anthropic');
   console.log('  5) Kimi');
   console.log('  6) Custom OpenAI-compatible');
-  const choice = (await rl.question('Provider [1]: ')).trim() || '1';
+  choice = (await rl.question('Provider [1]: ')).trim() || '1';
+  }
+  if (!choice) return console.log('graph-auto configure cancelled.');
   const preset = providerPreset(choice);
   if (preset.customOpenAI) {
     await configureOpenAICompatibleEnv(rl, preset);
@@ -407,13 +571,7 @@ async function maybeInstallWatch() {
     return;
   }
   if (!process.stdin.isTTY || !process.stdout.isTTY) return;
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const answer = await rl.question('Install Watchman dirty trigger for this workspace? [y/N] ');
-    if (/^y(es)?$/i.test(answer.trim())) await installWatch();
-  } finally {
-    rl.close();
-  }
+  if (await tuiConfirm('Install Watchman dirty trigger for this workspace?', false)) await installWatch();
 }
 
 async function handleWatch() {
@@ -463,12 +621,8 @@ async function offerWatchmanInstall() {
     console.error('Install Watchman first: https://facebook.github.io/watchman/docs/install');
     return;
   }
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const answer = await rl.question('watchman not found. Run "brew install watchman" now? [Y/n] ');
-    if (!/^n(o)?$/i.test(answer.trim())) runInteractive('brew', ['install', 'watchman']);
-  } finally {
-    rl.close();
+  if (await tuiConfirm('watchman not found. Run "brew install watchman" now?', true)) {
+    runInteractive('brew', ['install', 'watchman']);
   }
 }
 
@@ -655,8 +809,51 @@ function printStatus() {
   );
 }
 
-function ensureInitialized() {
+function printHelp() {
+  console.log(`Usage: graph-auto <command> [options]
+
+Commands:
+  setup                 Configure current workspace and optional subprojects
+  init                  Initialize missing graph outputs
+  configure             Configure graphify provider/model interactively
+  enable | disable      Toggle graph-auto for the current workspace
+  status                Print workspace configuration and last run status
+  watch status          Print Watchman trigger status
+  git-hooks status      Print git hook status
+
+Common options:
+  --scan-root <dir>     Scan a specific root for git subprojects
+  --all-subprojects     Configure every detected subproject
+  --no-subprojects      Skip subproject detection
+  --no-tool-sync        Skip graphify/codegraph integration sync
+  --update-tools        Update graphify/codegraph packages before setup
+  --no-init             Skip initial graph generation
+  --yes-init            Run initial graph generation without prompting`);
+}
+
+async function shouldRunInit() {
+  if (flags.has('--no-init')) {
+    writeStatus('skipped', { action: 'init', reason: 'disabled_by_flag' });
+    console.log('graph-auto init skipped: --no-init');
+    return false;
+  }
+  if (flags.has('--yes-init')) return true;
+  const maxFiles = Number(config.initMaxFiles ?? config.maxFiles);
+  if (!Number.isFinite(maxFiles) || maxFiles <= 0) return true;
+  const count = countFiles(cwd, maxFiles + 1);
+  if (count <= maxFiles) return true;
+  const message = `graph-auto init found more than ${maxFiles} files. Run graph initialization here?`;
+  if (process.stdin.isTTY && process.stdout.isTTY) {
+    if (await tuiConfirm(message, false)) return true;
+  }
+  writeStatus('skipped', { action: 'init', reason: 'too_many_files', files: count, maxFiles });
+  console.log(`graph-auto init skipped: too many files (${count} > ${maxFiles}). Use --yes-init to run anyway.`);
+  return false;
+}
+
+async function ensureInitialized() {
   ensureStateDir();
+  if (!(await shouldRunInit())) return;
   const lockFd = acquireLock();
   if (lockFd === null) {
     writeStatus('skipped', { action: 'init', reason: 'init_running', lock: lockPath });
@@ -664,13 +861,21 @@ function ensureInitialized() {
     return;
   }
   try {
-    if (skipMissingDependencies()) return;
+    const { codegraphAvailable, graphifyAvailable, missing } = availableGraphCommands('init');
     const commands = [];
-    if (!fs.existsSync(path.join(cwd, '.codegraph'))) {
+    if (codegraphAvailable && !fs.existsSync(path.join(cwd, '.codegraph'))) {
       commands.push(run(config.codegraph, config.codegraphInitArgs, config.initCommandTimeoutSeconds));
+    } else if (!codegraphAvailable) {
+      logMissingTool('codegraph', missing);
     }
-    if (!fs.existsSync(path.join(cwd, 'graphify-out', 'graph.json'))) {
+    if (graphifyAvailable && !fs.existsSync(path.join(cwd, 'graphify-out', 'graph.json'))) {
       commands.push(run(config.graphify, config.graphifyInitArgs, config.initCommandTimeoutSeconds));
+    } else if (!graphifyAvailable) {
+      logMissingTool('graphify', missing);
+    }
+    if (commands.length === 0 && missing.length === 2) {
+      writeStatus('skipped', { action: 'init', reason: 'missing_deps', missing });
+      return;
     }
     writeStatus('ok', { action: 'init', commands });
   } finally {
@@ -689,7 +894,13 @@ function markDirty() {
 function updateIfDirty() {
   ensureStateDir();
   if (!fs.existsSync(dirtyPath)) return;
-  if (skipMissingDependencies()) return;
+  const { codegraphAvailable, graphifyAvailable, missing } = availableGraphCommands('update');
+  if (!codegraphAvailable) logMissingTool('codegraph', missing);
+  if (!graphifyAvailable) logMissingTool('graphify', missing);
+  if (!codegraphAvailable && !graphifyAvailable) {
+    writeStatus('skipped', { action: 'update', reason: 'missing_deps', missing });
+    return;
+  }
   if (tooSoon()) return;
   if (tooLarge()) return;
   if (!resourcesOk()) return;
@@ -701,7 +912,9 @@ function updateIfDirty() {
   }
   try {
     writeStatus('running', { action: 'update' });
-    const commands = [run(config.codegraph, config.codegraphSyncArgs), run(config.graphify, config.graphifyUpdateArgs)];
+    const commands = [];
+    if (codegraphAvailable) commands.push(run(config.codegraph, config.codegraphSyncArgs));
+    if (graphifyAvailable) commands.push(run(config.graphify, config.graphifyUpdateArgs));
     fs.rmSync(dirtyPath, { force: true });
     writeStatus('ok', { action: 'update', commands });
   } finally {
@@ -816,6 +1029,12 @@ timeout=$2
 shift 2
 "$@" &
 pid=$!
+cleanup() {
+  pkill -TERM -P "$pid" 2>/dev/null || true
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+trap 'cleanup; printf "\rgraph-auto cancelled %s\n" "$label"; exit 130' INT TERM HUP
 start=$(date +%s)
 i=0
 spin='-\\|/'
@@ -823,8 +1042,7 @@ while kill -0 "$pid" 2>/dev/null; do
   now=$(date +%s)
   elapsed=$((now - start))
   if [ "$elapsed" -ge "$timeout" ]; then
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
+    cleanup
     printf '\\rgraph-auto timeout %s (%ss)\\n' "$label" "$elapsed"
     exit 124
   fi
@@ -864,11 +1082,20 @@ function graphifyArgs(command, commandArgs) {
   return next;
 }
 
-function skipMissingDependencies() {
-  const missing = [config.codegraph, config.graphify].filter((command) => !commandExists(command));
-  if (missing.length === 0) return false;
-  writeStatus('skipped', { action, reason: 'missing_deps', missing });
-  return true;
+function availableGraphCommands(nextAction) {
+  const codegraphAvailable = commandExists(config.codegraph);
+  const graphifyAvailable = commandExists(config.graphify);
+  const missing = [];
+  if (!codegraphAvailable) missing.push(config.codegraph);
+  if (!graphifyAvailable) missing.push(config.graphify);
+  if (missing.length > 0) writeStatus('partial', { action: nextAction, reason: 'missing_deps', missing });
+  return { codegraphAvailable, graphifyAvailable, missing };
+}
+
+function logMissingTool(tool, missing) {
+  if (process.stdout.isTTY && missing.includes(config[tool])) {
+    console.log(`graph-auto ${tool} skipped: ${config[tool]} is not installed.`);
+  }
 }
 
 function commandExists(command) {

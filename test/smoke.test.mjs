@@ -126,6 +126,42 @@ exit 0
   assert.equal(fs.existsSync(path.join(workspace, '.codex', 'graph-auto', 'dirty')), false);
 });
 
+test('macOS resource guard uses memory pressure instead of raw free memory', () => {
+  if (process.platform !== 'darwin') return;
+  const root = tempDir();
+  const workspace = path.join(root, 'workspace');
+  const log = path.join(root, 'tools.log');
+  const bin = installFakeTools(root, log);
+  fs.mkdirSync(path.join(workspace, '.codex', 'graph-auto'), { recursive: true });
+  writeExecutable(
+    path.join(bin, 'memory_pressure'),
+    `#!/bin/sh
+echo 'The system has 17179869184 (1048576 pages with a page size of 16384).'
+echo 'System-wide memory free percentage: 32%'
+exit 0
+`
+  );
+  fs.writeFileSync(
+    path.join(workspace, '.codex', 'graph-auto.json'),
+    JSON.stringify({
+      enabled: true,
+      codegraph: 'codegraph',
+      graphify: 'graphify',
+      minUpdateIntervalSeconds: 0,
+      resourceGuard: true,
+      maxLoadPerCore: 999,
+      minFreeMemoryMb: 2048,
+    })
+  );
+  fs.writeFileSync(path.join(workspace, '.codex', 'graph-auto', 'dirty'), new Date().toISOString());
+
+  runGraphAuto(workspace, ['update'], { PATH: `${bin}:${process.env.PATH}` });
+
+  assert.match(fs.readFileSync(log, 'utf8'), /codegraph sync \./);
+  assert.match(fs.readFileSync(log, 'utf8'), /graphify \. --update/);
+  assert.equal(fs.existsSync(path.join(workspace, '.codex', 'graph-auto', 'dirty')), false);
+});
+
 test('init guard skips large workspace unless --yes-init is passed', () => {
   const root = tempDir();
   const workspace = path.join(root, 'workspace');

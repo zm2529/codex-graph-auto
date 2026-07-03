@@ -214,7 +214,7 @@ function loadConfig() {
     commandTimeoutSeconds: 120,
     initCommandTimeoutSeconds: 900,
     resourceGuard: true,
-    maxLoadPerCore: 0.75,
+    maxLoadPerCore: 1.5,
     minFreeMemoryMb: 2048,
     codegraph: 'codegraph',
     graphify: 'graphify',
@@ -926,7 +926,7 @@ function updateIfDirty() {
 function resourcesOk() {
   if (!config.resourceGuard) return true;
   const loadPerCore = os.loadavg()[0] / Math.max(os.cpus().length, 1);
-  const freeMb = os.freemem() / 1024 / 1024;
+  const freeMb = availableMemoryMb();
   if (loadPerCore > Number(config.maxLoadPerCore)) {
     writeStatus('skipped', { action: 'update', reason: 'resource_guard_load', loadPerCore });
     return false;
@@ -936,6 +936,15 @@ function resourcesOk() {
     return false;
   }
   return true;
+}
+
+function availableMemoryMb() {
+  if (process.platform === 'darwin') {
+    const result = spawnSync('memory_pressure', ['-Q'], { encoding: 'utf8' });
+    const match = result.status === 0 && result.stdout.match(/free percentage:\s*(\d+(?:\.\d+)?)%/i);
+    if (match) return (os.totalmem() * Number(match[1])) / 100 / 1024 / 1024;
+  }
+  return os.freemem() / 1024 / 1024;
 }
 
 function tooSoon() {
